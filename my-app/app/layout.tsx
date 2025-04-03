@@ -1,4 +1,5 @@
 'use client'
+
 import { useState, useEffect } from "react"
 import { Inter } from 'next/font/google'
 // ... rest of your imports
@@ -12,6 +13,7 @@ import Header from '@/components/Header'
 
 import { Toaster } from "react-hot-toast"
 import Sidebar from "@/components/Sidebar"
+import { getAvailableRewards, getUserByEmail } from "@/utils/db/actions"
 
 const inter = Inter({ subsets: ['latin'] })
 
@@ -22,6 +24,29 @@ export default function RootLayout({
 }>) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [totalEarnings, setTotalEarnings] = useState(0)
+
+  useEffect(() => {
+    const fetchTotalEarnings = async () => {
+      try {
+        const userEmail = localStorage.getItem('userEmail')
+        if (userEmail) {
+          const user = await getUserByEmail(userEmail)
+          console.log('user from layout', user);
+          
+          if (user) {
+            const availableRewards = await getAvailableRewards(user.id) as any
+            console.log('availableRewards from layout', availableRewards);
+                        setTotalEarnings(availableRewards)
+          }
+        }
+      } catch (error) {
+        console.error('Error fetching total earnings:', error)
+      }
+    }
+
+    fetchTotalEarnings()
+  }, [])
+
 
   return (
     <html lang="en">
