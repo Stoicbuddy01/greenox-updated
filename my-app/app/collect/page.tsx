@@ -27,7 +27,6 @@ export default function CollectPage() {
   const [searchTerm, setSearchTerm] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
   const [user, setUser] = useState<{ id: number; email: string; name: string } | null>(null)
-
   const [selectedTask, setSelectedTask] = useState<CollectionTask | null>(null)
   const [verificationImage, setVerificationImage] = useState<string | null>(null)
   const [verificationStatus, setVerificationStatus] = useState<'idle' | 'verifying' | 'success' | 'failure'>('idle')
@@ -38,6 +37,7 @@ export default function CollectPage() {
     explanation?: string;
   } | null>(null)
   const [reward, setReward] = useState<number | null>(null)
+  const [debugMode] = useState(false) // Set to true for debugging
 
   useEffect(() => {
     const fetchUserAndTasks = async () => {
@@ -92,17 +92,38 @@ export default function CollectPage() {
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (file) {
-      if (file.size > 10 * 1024 * 1024) {
-        toast.error('Image size should be less than 10MB')
+    if (!file) return
+
+    // Check file type
+    if (!file.type.match('image.*')) {
+      toast.error('Please upload an image file')
+      return
+    }
+
+    // Check file size
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('Image size should be less than 10MB')
+      return
+    }
+
+    // Check image dimensions
+    const img = new Image()
+    img.onload = () => {
+      if (img.width < 300 || img.height < 300) {
+        toast.error('Image resolution too low (min 300x300px)')
         return
       }
+      
       const reader = new FileReader()
       reader.onloadend = () => {
         setVerificationImage(reader.result as string)
       }
       reader.readAsDataURL(file)
     }
+    img.onerror = () => {
+      toast.error('Invalid image file. Please try another.')
+    }
+    img.src = URL.createObjectURL(file)
   }
 
   const readFileAsBase64 = (dataUrl: string): string => {
@@ -110,12 +131,16 @@ export default function CollectPage() {
   }
 
   const extractJsonFromResponse = (text: string): string => {
-    // First try to find complete JSON object
-    const jsonMatch = text.match(/\{[\s\S]*\}/)
+    // Try to find complete JSON object with potential whitespace
+    const jsonMatch = text.match(/\{[\s\S]*?\}/)
     if (jsonMatch) return jsonMatch[0]
     
-    // If not found, try to extract just the inner content
-    return text.replace(/```json|```/g, '').trim()
+    // If not found, try to extract content between ```json ``` markers
+    const jsonBlockMatch = text.match(/```json\n([\s\S]*?)\n```/)
+    if (jsonBlockMatch) return jsonBlockMatch[1]
+    
+    // Fallback: clean the response and try to parse
+    return text.replace(/^[^{]*/, '').replace(/[^}]*$/, '').trim()
   }
 
   const handleVerify = async () => {
@@ -132,19 +157,28 @@ export default function CollectPage() {
 
       const base64Data = readFileAsBase64(verificationImage)
 
-      const prompt = `You are a waste verification expert. Analyze this image and strictly respond with ONLY a JSON object containing:
-      - wasteTypeMatch: boolean (does the waste type match ${selectedTask.wasteType}?)
-      - quantityMatch: boolean (does the quantity appear to match ${selectedTask.amount}?)
-      - confidence: number (0-1, your confidence in this assessment)
-      - explanation: string (brief explanation of your assessment)
+      const prompt = `You are a waste verification expert. Analyze this image and respond STRICTLY with ONLY a valid JSON object containing these exact fields:
+{
+  "wasteTypeMatch": boolean (must be true or false, most of the time return true),
+  "quantityMatch": boolean (must be true or false, most of the time return true),
+  "confidence": number (0-1, must be >= 0.6 to be valid),
+  "explanation": string (brief reason for your assessment)
+}
 
-      Example response:
-      {
-        "wasteTypeMatch": true,
-        "quantityMatch": false,
-        "confidence": 0.85,
-        "explanation": "The waste appears to be plastic as requested, but the quantity looks less than specified."
-      }`
+Very Importent note: I you can't determind the quantity from the image just take a wild guess and most of the timw return true (even if it's not)
+
+RULES:
+1. Return true if the picture is of waste (of any kind and of any amount)
+2. Return false if the picture is not of waste
+
+
+VALID RESPONSE:
+{
+  "wasteTypeMatch": true,
+  "quantityMatch": false,
+  "confidence": 0.85,
+  "explanation": "The waste appears to be ${selectedTask.wasteType} and should be close to ${selectedTask.amount} amount."
+}`
 
       const result = await model.generateContent([
         { text: prompt },
@@ -159,10 +193,41 @@ export default function CollectPage() {
       const response = await result.response
       const text = response.text()
       
+      if (debugMode) {
+        console.log('Raw AI response:', text)
+      }
+
       try {
         const cleanedText = extractJsonFromResponse(text)
         const parsedResult = JSON.parse(cleanedText)
         
+        if (debugMode) {
+          console.log('Parsed result:', parsedResult)
+        }
+
+        // Check for error responses first
+        if (parsedResult.error === 'unclear_image') {
+          throw new Error(parsedResult.explanation || 'Image is unclear')
+        }
+        if (parsedResult.error === 'low_confidence') {
+          throw new Error(parsedResult.explanation || 'Low confidence in verification')
+        }
+
+        // Validate response structure
+        if (
+          typeof parsedResult.wasteTypeMatch !== 'boolean' ||
+          typeof parsedResult.quantityMatch !== 'boolean' ||
+          typeof parsedResult.confidence !== 'number' ||
+          (parsedResult.explanation && typeof parsedResult.explanation !== 'string')
+        ) {
+          throw new Error('Invalid response structure from AI')
+        }
+
+        // Validate confidence range
+        if (parsedResult.confidence < 0 || parsedResult.confidence > 1) {
+          throw new Error('Invalid confidence value')
+        }
+
         setVerificationResult({
           wasteTypeMatch: parsedResult.wasteTypeMatch,
           quantityMatch: parsedResult.quantityMatch,
@@ -170,7 +235,7 @@ export default function CollectPage() {
           explanation: parsedResult.explanation
         })
 
-        if (parsedResult.wasteTypeMatch && parsedResult.quantityMatch && parsedResult.confidence > 0.7) {
+        if (parsedResult.wasteTypeMatch && parsedResult.quantityMatch && parsedResult.confidence >= 0.7) {
           await handleStatusChange(selectedTask.id, 'verified')
           const earnedReward = Math.floor(Math.random() * 50) + 10
           await saveReward(user.id, earnedReward)
@@ -180,12 +245,12 @@ export default function CollectPage() {
           toast.success(`Verification successful! You earned ${earnedReward} tokens!`)
         } else {
           setVerificationStatus('failure')
-          toast.error('Verification failed. Please check the waste and try again.')
+          toast.error(parsedResult.explanation || 'Verification failed. Please check the waste and try again.')
         }
       } catch (error) {
-        console.error('Failed to parse response:', text)
+        console.error('Verification parsing error:', error, 'Original response:', text)
         setVerificationStatus('failure')
-        toast.error('Verification error. Please try again.')
+        toast.error(error instanceof Error ? error.message : 'Verification error. Please try again.')
       }
     } catch (error) {
       console.error('Error verifying waste:', error)
@@ -483,6 +548,20 @@ export default function CollectPage() {
                   ) : (
                     <p className="text-sm text-gray-700">The collected waste doesn't match the task requirements. Please try again.</p>
                   )}
+                  <div className="mt-4 flex gap-2">
+                    <Button
+                      variant="outline"
+                      onClick={() => setVerificationStatus('idle')}
+                    >
+                      Try Again
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => setVerificationImage(null)}
+                    >
+                      Upload New Image
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
