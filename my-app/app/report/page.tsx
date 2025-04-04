@@ -1,18 +1,40 @@
 'use client'
-import { useState, useCallback, useEffect } from 'react'
-import { MapPin, Upload, CheckCircle, Loader, XCircle, ChevronRight, Trash2 } from 'lucide-react'
+import { useState, useEffect, useRef } from 'react'
+import { MapPin, Upload, CheckCircle, Loader, XCircle, Trash2, ChevronRight, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { GoogleGenerativeAI } from '@google/generative-ai'
-import { StandaloneSearchBox, useJsApiLoader } from '@react-google-maps/api'
-import { Libraries } from '@react-google-maps/api'
 import { useRouter } from 'next/navigation'
 import { toast } from 'react-hot-toast'
 import { createReport, createUser, getRecentReports, getUserByEmail } from '@/utils/db/actions'
+import dynamic from 'next/dynamic'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
 
-const geminiApiKey = process.env.GEMINI_API_KEY;
-const googleMapsApiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+// Fix for default marker icons
+delete L.Icon.Default.prototype._getIconUrl
+L.Icon.Default.mergeOptions({
+  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
+  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
+  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png'
+})
 
-const libraries: Libraries = ['places'];
+// Dynamic imports with SSR disabled
+const MapContainer = dynamic(
+  () => import('react-leaflet').then((mod) => mod.MapContainer),
+  { ssr: false }
+)
+const TileLayer = dynamic(
+  () => import('react-leaflet').then((mod) => mod.TileLayer),
+  { ssr: false }
+)
+const Marker = dynamic(
+  () => import('react-leaflet').then((mod) => mod.Marker),
+  { ssr: false }
+)
+const Popup = dynamic(
+  () => import('react-leaflet').then((mod) => mod.Popup),
+  { ssr: false }
+)
 
 interface VerificationResult {
   wasteType: string;
@@ -29,98 +51,61 @@ interface Report {
 }
 
 export default function ReportPage() {
-  const [user, setUser] = useState<{ id: number; email: string; name: string } | null>(null);
-  const router = useRouter();
-  const [reports, setReports] = useState<Report[]>([]);
+  const [user, setUser] = useState<{ id: number; email: string; name: string } | null>(null)
+  const router = useRouter()
+  const [reports, setReports] = useState<Report[]>([])
   const [newReport, setNewReport] = useState({
     location: '',
     type: '',
     amount: '',
-  });
-  const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
-  const [verificationStatus, setVerificationStatus] = useState<'idle' | 'verifying' | 'success' | 'failure'>('idle');
-  const [verificationResult, setVerificationResult] = useState<VerificationResult | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [searchBox, setSearchBox] = useState<google.maps.places.SearchBox | null>(null);
-
-  const { isLoaded } = useJsApiLoader({
-    id: 'google-map-script',
-    googleMapsApiKey: googleMapsApiKey!,
-    libraries: libraries
-  });
-
-  const onLoad = useCallback((ref: google.maps.places.SearchBox) => {
-    setSearchBox(ref);
-  }, []);
-
-  const onPlacesChanged = () => {
-    if (searchBox) {
-      const places = searchBox.getPlaces();
-      if (places && places.length > 0) {
-        const place = places[0];
-        setNewReport(prev => ({
-          ...prev,
-          location: place.formatted_address || '',
-        }));
-      }
-    }
-  };
+  })
+  const [file, setFile] = useState<File | null>(null)
+  const [preview, setPreview] = useState<string | null>(null)
+  const [verificationStatus, setVerificationStatus] = useState<'idle' | 'verifying' | 'success' | 'failure'>('idle')
+  const [verificationResult, setVerificationResult] = useState<VerificationResult | null>(null)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [mapCenter, setMapCenter] = useState<[number, number]>([22.5726, 88.3639]) // Default to Kolkata
+  const mapRef = useRef<L.Map | null>(null)
+  const markerRef = useRef<L.Marker | null>(null)
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value } = e.target;
-    setNewReport({ ...newReport, [name]: value });
-  };
+    const { name, value } = e.target
+    setNewReport({ ...newReport, [name]: value })
+  }
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
-      const selectedFile = e.target.files[0];
-      setFile(selectedFile);
-      const reader = new FileReader();
+      const selectedFile = e.target.files[0]
+      setFile(selectedFile)
+      const reader = new FileReader()
       reader.onload = (e) => {
-        setPreview(e.target?.result as string);
-      };
-      reader.readAsDataURL(selectedFile);
+        setPreview(e.target?.result as string)
+      }
+      reader.readAsDataURL(selectedFile)
     }
-  };
+  }
 
   const readFileAsBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-  };
-
-  const extractJSONFromResponse = (text: string): VerificationResult => {
-    // Try to parse directly as JSON first
-    try {
-      return JSON.parse(text);
-    } catch (e) {
-      // If that fails, try to extract JSON from Markdown code blocks
-      const jsonMatch = text.match(/```json\n([\s\S]*?)\n```/);
-      if (jsonMatch && jsonMatch[1]) {
-        return JSON.parse(jsonMatch[1].trim());
-      }
-      throw new Error('No valid JSON found in response');
-    }
-  };
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as string)
+      reader.onerror = reject
+      reader.readAsDataURL(file)
+    })
+  }
 
   const handleVerify = async () => {
-    if (!file) {
-      toast.error('Please upload an image first');
-      return;
-    }
-
+    if (!file) return;
+  
     setVerificationStatus('verifying');
     
     try {
-      const genAI = new GoogleGenerativeAI(geminiApiKey!);
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!);
       const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
-
+  
       const base64Data = await readFileAsBase64(file);
-
+  
       const prompt = `Analyze this waste image and respond with ONLY a JSON object containing:
       - wasteType (string): type of waste (e.g., plastic, organic, mixed)
       - quantity (string): estimated amount with unit (e.g., "500 kg", "2 cubic meters")
@@ -128,7 +113,7 @@ export default function ReportPage() {
       
       Example response:
       {"wasteType": "plastic bottles", "quantity": "500 kg", "confidence": 0.85}`;
-
+  
       const result = await model.generateContent([prompt, {
         inlineData: {
           data: base64Data.split(',')[1],
@@ -140,7 +125,16 @@ export default function ReportPage() {
       const text = response.text();
       
       try {
-        const parsedResult = extractJSONFromResponse(text);
+        // Clean the response (remove markdown formatting if present)
+        let cleanedResponse = text.trim();
+        if (cleanedResponse.startsWith('```json')) {
+          cleanedResponse = cleanedResponse.slice(7, -3).trim(); // Remove ```json and ```
+        } else if (cleanedResponse.startsWith('```')) {
+          cleanedResponse = cleanedResponse.slice(3, -3).trim(); // Remove ```
+        }
+  
+        const parsedResult = JSON.parse(cleanedResponse);
+        
         if (parsedResult.wasteType && parsedResult.quantity && parsedResult.confidence) {
           setVerificationResult(parsedResult);
           setVerificationStatus('success');
@@ -162,6 +156,41 @@ export default function ReportPage() {
       console.error('Error verifying waste:', error);
       toast.error('Failed to verify waste. Please try again.');
       setVerificationStatus('failure');
+    }
+  };
+
+  const handleSearch = async () => {
+    if (!searchQuery.trim()) return;
+    
+    try {
+      const response = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(searchQuery)}`
+      );
+      const data = await response.json();
+      
+      if (data.length > 0) {
+        const { lat, lon } = data[0];
+        const newCenter: [number, number] = [parseFloat(lat), parseFloat(lon)];
+        setMapCenter(newCenter);
+        
+        if (mapRef.current) {
+          mapRef.current.flyTo(newCenter, 15);
+        }
+        if (markerRef.current) {
+          markerRef.current.setLatLng(newCenter);
+        }
+        
+        setNewReport({
+          ...newReport,
+          location: `${newCenter[0].toFixed(4)}, ${newCenter[1].toFixed(4)}`
+        });
+        toast.success('Location found!');
+      } else {
+        toast.error('Location not found');
+      }
+    } catch (error) {
+      toast.error('Error searching location');
+      console.error('Search error:', error);
     }
   };
 
@@ -209,26 +238,26 @@ export default function ReportPage() {
 
   useEffect(() => {
     const checkUser = async () => {
-      const email = localStorage.getItem('userEmail');
+      const email = localStorage.getItem('userEmail')
       if (email) {
-        let user = await getUserByEmail(email);
+        let user = await getUserByEmail(email)
         if (!user) {
-          user = await createUser(email, 'Anonymous User');
+          user = await createUser(email, 'Anonymous User')
         }
-        setUser(user);
+        setUser(user)
         
-        const recentReports = await getRecentReports();
+        const recentReports = await getRecentReports()
         const formattedReports = recentReports.map(report => ({
           ...report,
           createdAt: report.createdAt.toISOString().split('T')[0]
-        }));
-        setReports(formattedReports);
+        }))
+        setReports(formattedReports)
       } else {
-        router.push('/login'); 
+        router.push('/login') 
       }
-    };
-    checkUser();
-  }, [router]);
+    }
+    checkUser()
+  }, [router])
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-green-50 to-blue-50 p-4 md:p-8">
@@ -282,15 +311,15 @@ export default function ReportPage() {
                         <img 
                           src={preview} 
                           alt="Waste preview" 
-                          className="max-w-full max-h-full object-contain" 
+                          className="max-w-full max-h-full object-contain rounded-lg" 
                         />
                         <button
                           type="button"
                           onClick={() => {
-                            setFile(null);
-                            setPreview(null);
-                            setVerificationStatus('idle');
-                            setVerificationResult(null);
+                            setFile(null)
+                            setPreview(null)
+                            setVerificationStatus('idle')
+                            setVerificationResult(null)
                           }}
                           className="absolute top-2 right-2 p-2 bg-white/80 hover:bg-white rounded-full shadow-md hover:shadow-lg transition-all"
                           aria-label="Remove image"
@@ -356,45 +385,95 @@ export default function ReportPage() {
                   </div>
                 )}
 
-                {/* Form Fields */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mb-6">
-                  <div className="space-y-1">
-                    <label htmlFor="location" className="block text-sm font-medium text-gray-700">
-                      Location
-                    </label>
-                    {isLoaded ? (
-                      <StandaloneSearchBox onLoad={onLoad} onPlacesChanged={onPlacesChanged}>
-                        <div className="relative">
-                          <input
-                            type="text"
-                            id="location"
-                            name="location"
-                            value={newReport.location}
-                            onChange={handleInputChange}
-                            required
-                            className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all bg-white"
-                            placeholder="Enter waste location"
-                          />
-                          <MapPin className="absolute right-3 top-3.5 h-5 w-5 text-gray-400" />
-                        </div>
-                      </StandaloneSearchBox>
-                    ) : (
-                      <div className="relative">
-                        <input
-                          type="text"
-                          id="location"
-                          name="location"
-                          value={newReport.location}
-                          onChange={handleInputChange}
-                          required
-                          className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent transition-all bg-white"
-                          placeholder="Enter waste location"
-                        />
-                        <MapPin className="absolute right-3 top-3.5 h-5 w-5 text-gray-400" />
-                      </div>
-                    )}
+                {/* Location Search and Map */}
+                <div className="space-y-1 mb-6">
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Search Location
+                  </label>
+                  <div className="flex gap-2 mb-4">
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search for a location..."
+                        className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-green-500"
+                        onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
+                      />
+                      <Search className="absolute left-3 top-2.5 h-5 w-5 text-gray-400" />
+                    </div>
+                    <Button 
+                      onClick={handleSearch}
+                      className="bg-blue-600 hover:bg-blue-700"
+                    >
+                      Search
+                    </Button>
                   </div>
 
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Location (Drag marker to exact spot)
+                  </label>
+                  <div className="h-96 rounded-lg overflow-hidden border border-gray-300 relative z-0">
+                    {typeof window !== 'undefined' && (
+                      <MapContainer 
+                        center={mapCenter}
+                        zoom={13}
+                        style={{ height: "100%", width: "100%" }}
+                        whenCreated={(map) => {
+                          mapRef.current = map
+                          map.on('dragstart', () => {
+                            if (markerRef.current) {
+                              markerRef.current.setOpacity(0.6)
+                            }
+                          })
+                        }}
+                      >
+                        <TileLayer
+                          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                        />
+                        <Marker 
+                          position={mapCenter}
+                          draggable={true}
+                          ref={(ref) => {
+                            if (ref) {
+                              markerRef.current = ref
+                            }
+                          }}
+                          eventHandlers={{
+                            dragstart: () => {
+                              if (markerRef.current) {
+                                markerRef.current.setOpacity(0.6)
+                              }
+                            },
+                            dragend: (e) => {
+                              const marker = e.target
+                              const position = marker.getLatLng()
+                              marker.setOpacity(1)
+                              setMapCenter([position.lat, position.lng])
+                              setNewReport({
+                                ...newReport,
+                                location: `${position.lat.toFixed(4)}, ${position.lng.toFixed(4)}`
+                              })
+                            }
+                          }}
+                        >
+                          <Popup>Drag me to the exact waste location</Popup>
+                        </Marker>
+                      </MapContainer>
+                    )}
+                  </div>
+                  <input
+                    type="hidden"
+                    name="location"
+                    value={newReport.location}
+                    onChange={handleInputChange}
+                    required
+                  />
+                </div>
+
+                {/* Waste Type and Amount */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mb-6">
                   <div className="space-y-1">
                     <label htmlFor="type" className="block text-sm font-medium text-gray-700">
                       Waste Type
@@ -508,7 +587,14 @@ export default function ReportPage() {
         .animate-fade-in {
           animation: fadeIn 0.3s ease-out forwards;
         }
+        .leaflet-container {
+          background-color: #f8fafc;
+        }
+        .leaflet-marker-icon {
+          filter: hue-rotate(120deg);
+          transition: opacity 0.2s ease;
+        }
       `}</style>
     </div>
-  );
+  )
 }
